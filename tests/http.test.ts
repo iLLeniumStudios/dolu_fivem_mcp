@@ -8,13 +8,16 @@ describe("local Streamable HTTP MCP", () => {
   let endpoint: ReturnType<typeof createHttpEndpoint>;
   let url: string;
   const logs: string[] = [];
+  const token = "a".repeat(64);
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
+    Authorization: `Bearer ${token}`,
   };
   beforeEach(async () => {
     endpoint = createHttpEndpoint({
       port: 0,
+      token,
       log: (line) => logs.push(line),
       createMcp: () => {
         const mcp = new McpServer({ name: "test", version: "1.0.0" });
@@ -40,7 +43,58 @@ describe("local Streamable HTTP MCP", () => {
   const rpc = (method: string, params: unknown = {}) =>
     JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
 
-  it("allows local access without authentication and refuses hostile Host/Origin", async () => {
+  it("requires the bearer token on /mcp but not on /health", async () => {
+    const body = rpc("tools/list");
+    const anonymous = {
+      "Content-Type": headers["Content-Type"],
+      Accept: headers.Accept,
+    };
+    const missing = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: anonymous,
+      body,
+    });
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("www-authenticate")).toMatch(/^Bearer/);
+    for (const authorization of [
+      `Bearer ${"b".repeat(64)}`,
+      `Bearer ${token}x`,
+      `Bearer ${token.slice(1)}`,
+      `Basic ${token}`,
+      token,
+    ]) {
+      const wrong = await fetch(`${url}/mcp`, {
+        method: "POST",
+        headers: { ...headers, Authorization: authorization },
+        body,
+      });
+      expect(wrong.status).toBe(401);
+      expect(wrong.headers.get("www-authenticate")).toMatch(/^Bearer/);
+    }
+    const allowed = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers,
+      body,
+    });
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toMatchObject({
+      result: { tools: [{ name: "echo" }] },
+    });
+    const health = await fetch(`${url}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.text()).not.toContain(token);
+  });
+  it("refuses an empty token at construction", () => {
+    expect(() =>
+      createHttpEndpoint({
+        port: 0,
+        token: "",
+        log: () => undefined,
+        createMcp: () => new McpServer({ name: "x", version: "1" }),
+      }),
+    ).toThrow("token");
+  });
+  it("allows /health without authentication and refuses hostile Host/Origin", async () => {
     expect((await fetch(`${url}/health`)).status).toBe(200);
     expect((await fetch(`${url}/health`, { headers })).status).toBe(200);
     const hostileHost = await new Promise<number | undefined>(

@@ -40,7 +40,10 @@ export const outcomeSchema = z.object({
   error: z.string().max(8192).optional(),
   logs: z.array(logSchema).max(MAX_LOGS),
   durationMs: z.number().finite().nonnegative(),
+  /** Some return values were replaced with `{ $type: "truncated", bytes }` placeholders. */
   truncated: z.boolean().optional(),
+  /** Number of captured logs omitted from `logs` to fit the transport size limit. */
+  droppedLogs: z.number().int().nonnegative().optional(),
 });
 export type ExecutionInput = z.infer<typeof executionSchema>;
 export type WireRequest = z.infer<typeof wireRequestSchema>;
@@ -131,16 +134,91 @@ export function logText(values: unknown[]): string {
     .slice(0, 4096);
 }
 
+/** Exact UTF-8 byte length (lone surrogates count as U+FFFD, 3 bytes). */
+export function utf8Length(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function listBytes(sizes: number[], count = sizes.length): number {
+  let bytes = 2 + Math.max(0, count - 1);
+  for (let i = 0; i < count; i++) bytes += sizes[i] ?? 0;
+  return bytes;
+}
+
+/**
+ * Serializes an outcome within MAX_RESULT UTF-8 bytes while preserving
+ * `ok`/`error`: logs that do not fit are dropped (counted in `droppedLogs`),
+ * then the largest values are replaced with `{ $type: "truncated", bytes }`.
+ */
 export function encodeOutcome(outcome: Outcome): string {
-  const text = JSON.stringify(outcome);
-  // UTF-8 can need up to three bytes per UTF-16 code unit.
-  if (text.length * 3 <= MAX_RESULT) return text;
-  return JSON.stringify({
-    ok: false,
-    values: [],
-    logs: outcome.logs.slice(0, 5),
-    error: "Result exceeds the transport size limit; return a smaller value.",
+  const values = outcome.values.map((value) => JSON.stringify(value) ?? "null");
+  const logs = outcome.logs.map((log) => JSON.stringify(log));
+  const valueSizes = values.map(utf8Length);
+  const logSizes = logs.map(utf8Length);
+  const meta: Omit<Outcome, "values" | "logs"> = {
+    ok: outcome.ok,
+    error: outcome.error,
     durationMs: outcome.durationMs,
-    truncated: true,
-  } satisfies Outcome);
+    truncated: outcome.truncated,
+    droppedLogs: outcome.droppedLogs,
+  };
+  // `{...meta}` without its closing brace, plus `,"values":`, `,"logs":` and `}`.
+  const base = () => utf8Length(JSON.stringify(meta)) + 18;
+  const assemble = (kept: number) =>
+    `${JSON.stringify(meta).slice(0, -1)},"values":[${values.join(",")}],"logs":[${logs.slice(0, kept).join(",")}]}`;
+  if (base() + listBytes(valueSizes) + listBytes(logSizes) <= MAX_RESULT)
+    return assemble(logs.length);
+  const previouslyDropped = outcome.droppedLogs ?? 0;
+  // Reserve the widest droppedLogs value while sizing.
+  meta.droppedLogs = previouslyDropped + logs.length;
+  let valueBytes = listBytes(valueSizes);
+  if (base() + valueBytes + 2 > MAX_RESULT) {
+    meta.truncated = true;
+    const order = valueSizes
+      .map((size, index) => ({ size, index }))
+      .sort((a, b) => b.size - a.size);
+    for (const { size, index } of order) {
+      if (base() + valueBytes + 2 <= MAX_RESULT) break;
+      const placeholder = JSON.stringify({ $type: "truncated", bytes: size });
+      values[index] = placeholder;
+      valueSizes[index] = placeholder.length;
+      valueBytes += placeholder.length - size;
+    }
+    if (base() + valueBytes + 2 > MAX_RESULT)
+      return JSON.stringify({
+        ok: false,
+        values: [],
+        logs: [],
+        error:
+          "Result exceeds the transport size limit; return a smaller value.",
+        durationMs: outcome.durationMs,
+        truncated: true,
+        droppedLogs: previouslyDropped + logs.length,
+      } satisfies Outcome);
+  }
+  const available = MAX_RESULT - base() - valueBytes;
+  let used = 2;
+  let kept = 0;
+  for (const size of logSizes) {
+    const added = size + (kept > 0 ? 1 : 0);
+    if (used + added > available) break;
+    used += added;
+    kept++;
+  }
+  const dropped = previouslyDropped + logs.length - kept;
+  meta.droppedLogs = dropped > 0 ? dropped : undefined;
+  return assemble(kept);
 }

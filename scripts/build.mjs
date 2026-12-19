@@ -121,12 +121,33 @@ export async function buildAll(root = process.cwd()) {
   return buildId;
 }
 
+// Standalone stdio MCP for OS-level control (dist/host.cjs). Not loaded by
+// FXServer, so it is outside the resource build identity.
+export async function buildHost(root = process.cwd()) {
+  await build({
+    entryPoints: ["src/host/index.ts"],
+    outfile: "dist/host.cjs",
+    absWorkingDir: root,
+    platform: "node",
+    format: "cjs",
+    target: "node22",
+    bundle: true,
+    sourcemap: false,
+    legalComments: "eof",
+    logLevel: "info",
+    banner: { js: "#!/usr/bin/env node" },
+  });
+}
+
 async function main() {
   const watch = process.argv.includes("--watch");
   let previous;
   do {
     try {
-      if ((await computeBuildId()) !== previous) previous = await buildAll();
+      if ((await computeBuildId()) !== previous) {
+        previous = await buildAll();
+        if (previous) await buildHost();
+      }
     } catch (error) {
       if (!watch) throw error;
       console.error(

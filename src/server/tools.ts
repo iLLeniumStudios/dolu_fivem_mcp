@@ -20,6 +20,7 @@ import {
   nuiObservationReadSchema,
 } from "./nui";
 import { diagnose } from "./diagnostics";
+import type { DevconClient } from "./devcon";
 import { ScenarioRunner, scenarioSchema } from "./scenarios";
 import {
   FiveMInspector,
@@ -69,6 +70,16 @@ function failedJob(value: unknown): boolean {
     )
   );
 }
+function compilePattern(pattern: string | undefined): RegExp | undefined {
+  if (pattern === undefined) return undefined;
+  try {
+    return new RegExp(pattern, "i");
+  } catch (error) {
+    throw new Error(
+      `Invalid pattern: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
 function executionResult(job: Job, compact: boolean) {
   if (!compact) return job;
   const { logs, outcome, ...metadata } = job;
@@ -85,6 +96,16 @@ Cleanups run when the snippet exits. Raw timers/threads/entities are not automat
 Timeout/cancel is cooperative and does NOT guarantee code interruption or rollback.
 Use compact=true for executions when only returned values are needed; retrieve full logs only to investigate.
 Use wait=false for long operations, then get_execution with waitMs=10000 instead of repeated polls. A running response means keep waiting, not re-execute. cancel_execution explicitly cancels work. Never automatically retry side effects.`;
+
+/**
+ * Local game console over devcon; absent when disabled. OS-level tools (input,
+ * window capture, launch/quit) live in the separate stdio host server
+ * (dist/host.cjs) because FXServer's Node permission model blocks
+ * child_process.
+ */
+export interface HostTools {
+  devcon?: Pick<DevconClient, "status" | "command" | "commands">;
+}
 
 export function createTools(
   game: GameService,
@@ -104,6 +125,7 @@ export function createTools(
     | "listObservations"
   >,
   scenarios = new ScenarioRunner(),
+  host: HostTools = {},
 ): McpServer {
   const invokers = new Map<
     string,
@@ -241,7 +263,7 @@ No filesystem editing tools: use your editor. ${CONTRACT}`,
         serverConsole: game.consoleAvailable,
         clientLogs: compact
           ? undefined
-          : "Only captured snippet logs, not the global F8 console.",
+          : "Snippet logs (source=client) plus the local game's F8 console (source=client_console) while devcon is connected.",
         nui: {
           port: game.config.cdpPort,
           configuredPlayer: game.config.cdpPlayer || null,
@@ -249,6 +271,14 @@ No filesystem editing tools: use your editor. ${CONTRACT}`,
             ? undefined
             : "local CEF; call list_nui_frames to connect",
         },
+        clientConsole: host.devcon
+          ? compact
+            ? { connected: host.devcon.status().connected }
+            : host.devcon.status()
+          : "disabled",
+        hostTools: compact
+          ? undefined
+          : "Game input, window capture, launch/quit and the client log file are served by the separate fivem-host stdio MCP (node dist/host.cjs).",
         executions: game.jobs.list().filter((job) => job.state === "running")
           .length,
         transport: compact
@@ -425,8 +455,25 @@ No filesystem editing tools: use your editor. ${CONTRACT}`,
   const logShape = {
     after: z.number().int().nonnegative().optional(),
     limit: z.number().int().min(1).max(200).default(50),
-    source: z.enum(["server", "client", "audit"]).optional(),
-    contains: z.string().max(256).optional(),
+    source: z
+      .enum(["server", "client", "client_console", "audit"])
+      .optional()
+      .describe(
+        "server = FXServer console; client = snippet logs; client_console = the local game's F8 console (devcon); audit = MCP actions.",
+      ),
+    contains: z
+      .string()
+      .max(256)
+      .optional()
+      .describe("Literal case-insensitive substring."),
+    pattern: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe(
+        "Case-insensitive JavaScript regular expression matched against the message.",
+      ),
     playerId: player,
     executionId: z.string().uuid().optional(),
     channel: z.string().min(1).max(128).optional(),
@@ -434,25 +481,28 @@ No filesystem editing tools: use your editor. ${CONTRACT}`,
   };
   tool(
     "read_logs",
-    "Read bounded logs with an incremental cursor. Server console when available; client logs are captured snippets only. Capture begins when dolu_fivem_mcp starts.",
+    "Read bounded logs with an incremental cursor. Sources: FXServer console, snippet logs, the local game's F8 console (client_console, when devcon is connected) and MCP audit. level applies to console lines too: error = SCRIPT ERROR / Failed to / red ^1 lines, warn = warnings / ^3 lines. Color codes are stripped. Capture begins when dolu_fivem_mcp starts.",
     logShape,
     true,
-    (args) => game.logs.read(args),
+    (args) =>
+      game.logs.read({ ...args, pattern: compilePattern(args.pattern) }),
   );
   tool(
     "wait_for_log",
-    "Wait for a literal text match, not regex. Pass the cursor from before your action to avoid missing an early log. Otherwise watches new logs only.",
+    "Wait for a log line matching contains (literal) and/or pattern (regex). Pass the cursor from before your action (e.g. logCursor from execute_command) to avoid missing an early line; otherwise watches new logs only.",
     {
       ...logShape,
-      contains: z.string().min(1).max(256),
       timeoutMs: timeout,
     },
     true,
     async (args, signal) => {
+      if (!args.contains && !args.pattern)
+        throw new Error("Provide contains or pattern");
+      const pattern = compilePattern(args.pattern);
       let cursor = args.after ?? game.logs.read().nextCursor;
       const deadline = Date.now() + args.timeoutMs;
       while (Date.now() < deadline) {
-        const page = game.logs.read({ ...args, after: cursor });
+        const page = game.logs.read({ ...args, pattern, after: cursor });
         if (page.lines.length) return page;
         cursor = page.nextCursor;
         await delay(100, undefined, { signal });
@@ -670,6 +720,58 @@ No filesystem editing tools: use your editor. ${CONTRACT}`,
       }
     },
   );
+
+  const { devcon } = host;
+  if (devcon) {
+    tool(
+      "client_console_command",
+      "Run a command in the local game's F8 console (Legacy client devcon, no focus change) and return the lines it printed until quietMs of silence. Client console commands only (e.g. connect, disconnect, quit, resmon, netgraph, strdbg, a resource's RegisterCommand without the slash); for server console use execute_command. All client console output also streams into read_logs as source=client_console.",
+      {
+        command: z.string().min(1).max(4000),
+        quietMs: z.number().int().min(50).max(5000).default(250),
+        timeoutMs: z.number().int().min(100).max(30_000).default(5000),
+      },
+      false,
+      async ({ command, quietMs, timeoutMs }) => {
+        const cursor = game.logs.read().nextCursor;
+        const output = await devcon.command(command, { quietMs, timeoutMs });
+        return { ...output, logCursor: cursor };
+      },
+    );
+    tool(
+      "client_console_commands",
+      "List console commands/convars the local game announced over devcon. Use filter (case-insensitive substring); the full list is large.",
+      {
+        filter: z.string().min(1).max(128).optional(),
+        limit: z.number().int().min(1).max(500).default(100),
+      },
+      true,
+      async ({ filter, limit }) => {
+        // The game announces commands only once per process (later devcon
+        // sessions get an empty diff), so fall back to parsing `cmdlist`.
+        let names = devcon.commands();
+        if (!names.length && devcon.status().connected) {
+          const { lines } = await devcon.command("cmdlist", {
+            quietMs: 300,
+            timeoutMs: 5000,
+          });
+          names = lines
+            .filter((line) => line.channel === "CmdSystem")
+            .map((line) => line.message.trim())
+            .filter((name) => /^[^\s]+$/.test(name));
+        }
+        const query = filter?.toLowerCase();
+        const matches = names.filter(
+          (name) => !query || name.toLowerCase().includes(query),
+        );
+        return {
+          total: matches.length,
+          commands: matches.slice(0, limit),
+          connected: devcon.status().connected,
+        };
+      },
+    );
+  }
 
   tool(
     "run_scenario",

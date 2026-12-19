@@ -5,15 +5,18 @@ import { GameService } from "../src/server/game";
 import { z } from "zod";
 import { ScenarioRunner } from "../src/server/scenarios";
 import type { NuiDebugger } from "../src/server/nui";
+import type { DevconStatus } from "../src/server/devcon";
 
 describe("complete MCP tool surface", () => {
   let game: GameService;
   let endpoint: ReturnType<typeof createHttpEndpoint>;
   let url: string;
   let scenarios: ScenarioRunner;
+  const token = "test-token-0123456789abcdef";
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
+    Authorization: `Bearer ${token}`,
   };
   const nui = {
     frames: vi.fn(async () => []),
@@ -60,6 +63,7 @@ describe("complete MCP tool surface", () => {
     scenarios = new ScenarioRunner();
     endpoint = createHttpEndpoint({
       port: 0,
+      token,
       createMcp: () => createTools(game, nui, scenarios),
       log: () => {},
     });
@@ -127,6 +131,58 @@ describe("complete MCP tool surface", () => {
     expect(guide).toMatchObject({
       result: { contents: [{ text: expect.stringContaining("cooperative") }] },
     });
+  });
+  it("lists client console commands from cmdlist when devcon announced none", async () => {
+    const command = vi.fn(async () => ({
+      lines: [
+        { channel: "CmdSystem", message: "connect" },
+        { channel: "CmdSystem", message: "disconnect" },
+        { channel: "CmdSystem", message: "quit" },
+        { channel: "CmdSystem", message: "3 commands" },
+        { channel: "voip-mumble", message: "noise" },
+      ],
+      timedOut: false,
+    }));
+    const devcon = {
+      commands: () => [],
+      status: () => ({ connected: true }) as DevconStatus,
+      command,
+    };
+    const local = createHttpEndpoint({
+      port: 0,
+      token,
+      createMcp: () => createTools(game, nui, scenarios, { devcon }),
+      log: () => {},
+    });
+    await local.listen();
+    try {
+      const address = local.server.address();
+      if (!address || typeof address === "string")
+        throw new Error("No address");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "client_console_commands",
+            arguments: { filter: "connect" },
+          },
+        }),
+      });
+      expect(await response.json()).toMatchObject({
+        result: {
+          structuredContent: {
+            result: { total: 2, commands: ["connect", "disconnect"] },
+          },
+        },
+      });
+      expect(command).toHaveBeenCalledWith("cmdlist", expect.any(Object));
+    } finally {
+      await local.close();
+    }
   });
   it("filters resource discovery without changing the unfiltered response", async () => {
     const resources = [

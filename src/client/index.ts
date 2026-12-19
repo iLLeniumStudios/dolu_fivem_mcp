@@ -57,7 +57,14 @@ function sendProgress(raw: unknown, language: string): void {
     }
   }
 }
-on(names.luaLog, (raw: unknown) => sendProgress(raw, "lua"));
+// Local events can be raised by any resource; only our Lua executor may report.
+function foreign(): boolean {
+  const invoker: unknown = GetInvokingResource();
+  return typeof invoker === "string" && invoker !== "" && invoker !== resource;
+}
+on(names.luaLog, (raw: unknown) => {
+  if (!foreign()) sendProgress(raw, "lua");
+});
 
 onNet(names.execute, (raw: unknown) => {
   if (Number(source) !== 65535) {
@@ -143,7 +150,12 @@ onNet(names.execute, (raw: unknown) => {
 });
 
 on(names.luaResult, (id: unknown, raw: unknown) => {
-  if (typeof id !== "string" || pending.get(id)?.language !== "lua") return;
+  if (
+    foreign() ||
+    typeof id !== "string" ||
+    pending.get(id)?.language !== "lua"
+  )
+    return;
   try {
     if (typeof raw !== "string" || raw.length > MAX_RESULT)
       throw new Error("Invalid Lua result envelope");

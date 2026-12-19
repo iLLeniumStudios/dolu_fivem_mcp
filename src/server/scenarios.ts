@@ -20,6 +20,7 @@ const scenarioTools = [
   "inspect_player",
   "find_entities",
   "inspect_entity",
+  "client_console_command",
 ] as const;
 const pathSchema = z
   .array(z.union([z.string().max(128), z.number().int().nonnegative()]))

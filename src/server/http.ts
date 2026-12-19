@@ -3,11 +3,13 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/server";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 
 interface HttpOptions {
   port: number;
+  token: string;
   createMcp: () => McpServer;
   log: (message: string) => void;
 }
@@ -19,6 +21,8 @@ class HttpError extends Error {
     super(message);
   }
 }
+// Fixed-length digests keep timingSafeEqual length-safe.
+const digest = (value: string) => createHash("sha256").update(value).digest();
 function answer(res: ServerResponse, status: number, error: string): void {
   if (!res.headersSent)
     res.writeHead(status, {
@@ -28,6 +32,8 @@ function answer(res: ServerResponse, status: number, error: string): void {
   res.end(JSON.stringify({ error }));
 }
 export function createHttpEndpoint(options: HttpOptions) {
+  if (!options.token) throw new Error("MCP bearer token is required");
+  const expected = digest(options.token);
   const active = new Set<McpServer>();
   let requests = 0;
   let windowStart = Date.now();
@@ -82,6 +88,13 @@ export function createHttpEndpoint(options: HttpOptions) {
       return;
     }
     if (req.url !== "/mcp") throw new HttpError(404, "Not found");
+    const bearer = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(
+      req.headers.authorization ?? "",
+    )?.[1];
+    if (!bearer || !timingSafeEqual(digest(bearer), expected)) {
+      res.setHeader("WWW-Authenticate", 'Bearer realm="dolu_fivem_mcp"');
+      throw new HttpError(401, "Missing or invalid bearer token");
+    }
     if (req.method !== "POST") {
       res.setHeader("Allow", "POST");
       throw new HttpError(405, "Stateless MCP endpoint: use POST");

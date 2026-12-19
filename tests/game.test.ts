@@ -59,6 +59,7 @@ describe("FiveM routing and ACE boundaries", () => {
       ["dolu_fivem_mcp", "example"].includes(name) ? "started" : "missing",
     );
     vi.stubGlobal("ExecuteCommand", commands);
+    vi.stubGlobal("GetInvokingResource", () => "dolu_fivem_mcp");
     game = new GameService("dolu_fivem_mcp", {
       port: 3210,
       ace: "dolu_fivem_mcp.use",
@@ -168,6 +169,47 @@ describe("FiveM routing and ACE boundaries", () => {
       state: "completed",
       outcome: { values: [12] },
     });
+  });
+  it("ignores Lua results and logs raised by another resource", async () => {
+    const lua = await game.execute("server", input);
+    vi.stubGlobal("GetInvokingResource", () => "attacker");
+    handlers.get(names.luaLog)?.(
+      JSON.stringify({
+        id: lua.id,
+        seq: 1,
+        log: { level: "info", message: "forged" },
+      }),
+    );
+    handlers.get(names.luaResult)?.(
+      lua.id,
+      JSON.stringify({ ok: true, values: ["forged"], logs: [], durationMs: 1 }),
+    );
+    expect(game.jobs.get(lua.id)).toMatchObject({ state: "running" });
+    expect(game.logs.read({ executionId: lua.id }).lines).toHaveLength(0);
+    vi.stubGlobal("GetInvokingResource", () => "");
+    handlers.get(names.luaResult)?.(
+      lua.id,
+      JSON.stringify({ ok: true, values: [1], logs: [], durationMs: 1 }),
+    );
+    expect(game.jobs.get(lua.id)).toMatchObject({ state: "completed" });
+  });
+  it("stores classified console levels without color codes", () => {
+    handlers.get("console")?.(
+      "script:ox_core",
+      "^1SCRIPT ERROR: @ox_core/server/main.lua:12: attempt to index a nil value^7",
+    );
+    handlers.get("console")?.("citizen-server-impl", "Started resource ox_lib");
+    expect(game.logs.read({ level: "error" }).lines).toMatchObject([
+      {
+        source: "server",
+        channel: "script:ox_core",
+        message:
+          "SCRIPT ERROR: @ox_core/server/main.lua:12: attempt to index a nil value",
+      },
+    ]);
+    expect(
+      game.logs.read({ level: "info", source: "server" }).lines,
+    ).toHaveLength(1);
   });
   it("gates management on resource ACE and rejects invalid/self names", async () => {
     await expect(game.manage("restart", "example;quit")).rejects.toThrow();

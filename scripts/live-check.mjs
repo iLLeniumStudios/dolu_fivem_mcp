@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 
 const { values } = parseArgs({
@@ -18,6 +18,11 @@ assert(
   "soak must be 0..100",
 );
 const endpoint = `http://127.0.0.1:${port}/mcp`;
+// Bearer token: DOLU_FIVEM_MCP_TOKEN, else the resource's generated .mcp-token.
+const token = (
+  process.env.DOLU_FIVEM_MCP_TOKEN ??
+  (await readFile(new URL("../.mcp-token", import.meta.url), "utf8"))
+).trim();
 const report = {
   startedAt: new Date().toISOString(),
   checks: [],
@@ -33,6 +38,7 @@ async function rpc(method, params = {}) {
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++sequence, method, params }),
     signal: AbortSignal.timeout(75000),

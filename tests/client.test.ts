@@ -37,6 +37,7 @@ describe("bundled client in a Node-free FiveM-like V8 context", () => {
       setInterval: () => 1,
       clearInterval: vi.fn(),
       GetCurrentResourceName: () => "dolu_fivem_mcp",
+      GetInvokingResource: () => "dolu_fivem_mcp",
       PlayerPedId: () => 42,
       console: {
         log: vi.fn(),
@@ -92,6 +93,25 @@ describe("bundled client in a Node-free FiveM-like V8 context", () => {
     expect(JSON.parse(network.mock.calls[0]![2])).toMatchObject({
       values: [9],
     });
+  });
+  it("ignores Lua results raised by another resource", () => {
+    handlers.set(names.luaExecute, () => {
+      context.GetInvokingResource = () => "attacker";
+      handlers.get(names.luaResult)?.(
+        request.id,
+        JSON.stringify({
+          ok: true,
+          values: ["forged"],
+          logs: [],
+          durationMs: 0,
+        }),
+      );
+    });
+    handlers.get(names.execute)?.(
+      JSON.stringify({ ...request, language: "lua" }),
+    );
+    expect(network).not.toHaveBeenCalled();
+    handlers.get(names.cancel)?.(request.id);
   });
   it("fails fast when client concurrency is exhausted", () => {
     for (let i = 0; i < 9; i++) {

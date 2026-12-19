@@ -37,6 +37,81 @@ type Snippet = (
 const AsyncFunction = Object.getPrototypeOf(async function () {})
   .constructor as new (...args: string[]) => Snippet;
 
+/** Case-insensitive Levenshtein distance; returns `limit + 1` once it is exceeded. */
+function distance(a: string, b: string, limit: number): number {
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    let best = i;
+    for (let j = 1; j <= b.length; j++) {
+      const value = Math.min(
+        (previous[j] ?? 0) + 1,
+        (current[j - 1] ?? 0) + 1,
+        (previous[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      current.push(value);
+      if (value < best) best = value;
+    }
+    if (best > limit) return limit + 1;
+    previous = current;
+  }
+  return previous[b.length] ?? limit + 1;
+}
+
+/** Up to `count` names closest to `name` (small edit distance, then shared prefix). */
+export function suggestNames(
+  name: string,
+  candidates: Iterable<string>,
+  count = 3,
+): string[] {
+  const target = name.toLowerCase();
+  const limit = Math.max(1, Math.min(4, Math.floor(target.length / 3)));
+  const matches: Array<{ name: string; distance: number; prefix: number }> = [];
+  for (const candidate of candidates) {
+    if (candidate === name || Math.abs(candidate.length - name.length) > 4)
+      continue;
+    const lower = candidate.toLowerCase();
+    const found = distance(target, lower, limit);
+    if (found > limit) continue;
+    let prefix = 0;
+    while (prefix < lower.length && lower[prefix] === target[prefix]) prefix++;
+    matches.push({ name: candidate, distance: found, prefix });
+  }
+  return matches
+    .sort(
+      (a, b) =>
+        a.distance - b.distance ||
+        b.prefix - a.prefix ||
+        (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+    )
+    .slice(0, count)
+    .map((match) => match.name);
+}
+
+/**
+ * Adds `Did you mean: …?` after the first line of a ReferenceError/TypeError
+ * for an undefined name or a non-function call.
+ */
+export function didYouMean(
+  message: string,
+  candidates: () => Iterable<string>,
+): string {
+  const end = message.indexOf("\n");
+  const first = end < 0 ? message : message.slice(0, end);
+  const name =
+    /^(?:ReferenceError|TypeError): .*?([A-Za-z_$][\w$]*) is not (?:defined|a function)\b/.exec(
+      first,
+    )?.[1];
+  if (!name) return message;
+  const names = suggestNames(name, candidates());
+  if (names.length === 0) return message;
+  return `${first}\nDid you mean: ${names.join(", ")}?${end < 0 ? "" : message.slice(end)}`.slice(
+    0,
+    8192,
+  );
+}
+
 export class JavascriptExecutor {
   private readonly active = new Map<string, () => void>();
   constructor(private readonly runtime: Runtime) {}
@@ -155,7 +230,9 @@ export class JavascriptExecutor {
       outcome = {
         ok: false,
         values: [],
-        error: errorMessage(error),
+        error: didYouMean(errorMessage(error), () =>
+          Object.getOwnPropertyNames(globalThis),
+        ),
         logs,
         durationMs: Date.now() - start,
       };

@@ -2,12 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readConfig } from "../src/server/config";
 import { Jobs } from "../src/server/jobs";
 import { LogBuffer } from "../src/server/logs";
-import { JavascriptExecutor } from "../src/shared/executor";
+import {
+  JavascriptExecutor,
+  didYouMean,
+  suggestNames,
+} from "../src/shared/executor";
 import { scheduleTimeout } from "../src/shared/timer";
 import {
   encodeOutcome,
   executionSchema,
+  outcomeSchema,
   sanitize,
+  utf8Length,
   type ExecutionInput,
   type WireRequest,
 } from "../src/shared/protocol";
@@ -83,11 +89,52 @@ describe("serialization", () => {
     expect(sanitize(Array.from({ length: 102 }, () => 1))).toHaveLength(101);
     const raw = encodeOutcome({
       ok: true,
-      values: ["x".repeat(150000)],
-      logs: [],
+      values: ["x".repeat(150000), "small"],
+      logs: [{ level: "info", message: "kept" }],
       durationMs: 1,
     });
-    expect(JSON.parse(raw)).toMatchObject({ ok: false, truncated: true });
+    expect(JSON.parse(raw)).toEqual({
+      ok: true,
+      values: [{ $type: "truncated", bytes: 150002 }, "small"],
+      logs: [{ level: "info", message: "kept" }],
+      durationMs: 1,
+      truncated: true,
+    });
+  });
+  it("measures UTF-8 bytes exactly", () => {
+    for (const text of ["ascii", "é", "€", "😀", "\ud800x", "a€😀é"])
+      expect(utf8Length(text)).toBe(Buffer.byteLength(text));
+  });
+  it("drops logs before values and preserves ok/error within the byte limit", () => {
+    const logs = Array.from({ length: 100 }, () => ({
+      level: "info" as const,
+      message: "€".repeat(4000),
+    }));
+    const raw = encodeOutcome({
+      ok: false,
+      error: "boom",
+      values: ["value"],
+      logs,
+      durationMs: 1,
+    });
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(131_072);
+    const outcome = outcomeSchema.parse(JSON.parse(raw));
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: "boom",
+      values: ["value"],
+    });
+    expect(outcome.truncated).toBeUndefined();
+    expect(outcome.logs.length).toBeGreaterThan(0);
+    expect(outcome.logs.length + (outcome.droppedLogs ?? 0)).toBe(100);
+    const again = outcomeSchema.parse(
+      JSON.parse(
+        encodeOutcome({ ...outcome, logs: [...outcome.logs, ...logs] }),
+      ),
+    );
+    expect(again.logs.length + (again.droppedLogs ?? 0)).toBe(
+      outcome.logs.length + 100 + (outcome.droppedLogs ?? 0),
+    );
   });
 });
 
@@ -142,6 +189,33 @@ describe("JavaScript executor", () => {
     run.cancel(request.id);
     expect((await promise).ok).toBe(false);
     expect(cleaned).toHaveBeenCalledOnce();
+  });
+  it("suggests close global names for missing functions", async () => {
+    const names = ["GetPlayerPed", "GetPlayerPedId", "SetEntityCoords", "Wait"];
+    expect(suggestNames("GetPlayerPedd", names)).toEqual([
+      "GetPlayerPed",
+      "GetPlayerPedId",
+    ]);
+    expect(suggestNames("getentitycoords", ["GetEntityCoords"])).toEqual([
+      "GetEntityCoords",
+    ]);
+    expect(suggestNames("Completely", names)).toEqual([]);
+    expect(
+      didYouMean("TypeError: ctx.slep is not a function\n    at x", () => [
+        "sleep",
+      ]),
+    ).toBe(
+      "TypeError: ctx.slep is not a function\nDid you mean: sleep?\n    at x",
+    );
+    expect(didYouMean("Error: boom", () => ["boom"])).toBe("Error: boom");
+    vi.stubGlobal("GetPlayerPed", () => 1);
+    const outcome = await executor().execute({
+      ...request,
+      code: "return GetPlayerPedd(-1);",
+    });
+    expect(outcome.error).toContain(
+      "GetPlayerPedd is not defined\nDid you mean: GetPlayerPed",
+    );
   });
   it("bounds captured logs", async () => {
     const outcome = await executor().execute({

@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
-const { delimiter, dirname } = require("node:path");
+const { readFileSync } = require("node:fs");
+const { delimiter, dirname, join } = require("node:path");
 
 // npm exec exposes its temporary dependency directory through PATH.
 const paths = process.env.PATH.split(delimiter).map((entry) => dirname(entry));
@@ -10,14 +11,22 @@ async function main() {
     { name: "dolu-fivem-mcp-sdk-check", version: "1.0.0" },
     { capabilities: {} },
   );
+  const token = (
+    process.env.DOLU_FIVEM_MCP_TOKEN ??
+    readFileSync(join(__dirname, "..", ".mcp-token"), "utf8")
+  ).trim();
   const transport = new sdk.StreamableHTTPClientTransport(
     new URL("http://127.0.0.1:3210/mcp"),
+    { requestInit: { headers: { Authorization: `Bearer ${token}` } } },
   );
   try {
     await client.connect(transport);
     await client.ping();
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 35);
+    assert(
+      [35, 37].includes(tools.tools.length),
+      `Unexpected tool count ${tools.tools.length}`,
+    );
     const status = await client.callTool({ name: "status", arguments: {} });
     assert(!status.isError);
     const ready = status.structuredContent.result.players.filter(

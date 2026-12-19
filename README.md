@@ -16,20 +16,34 @@ A standalone MCP server connecting your assistant to the game, the server and NU
 
 ---
 
-Go beyond writing code. Let your assistant run a snippet, inspect the result, interact with a live interface and capture what actually appears in-game. **35 tools** cover the full development loop, from resource management to repeatable tests with screenshot evidence.
+Go beyond writing code. Let your assistant run a snippet, inspect the result, interact with a live interface and capture what actually appears in-game. **37 in-resource tools** plus a **10-tool local host server** cover the full development loop, from launching the game and resource management to real keyboard input and repeatable tests with screenshot evidence.
+
+> **iLLeniumStudios fork.** Differences from upstream [DoluTattoo/dolu_fivem_mcp](https://github.com/DoluTattoo/dolu_fivem_mcp):
+>
+> - Bearer-token authentication on `/mcp` (token auto-generated into the server-only `.mcp-token` file).
+> - The local game's whole F8 console streams into `read_logs`/`wait_for_log` (`source: "client_console"`, Legacy client devcon), plus `client_console_command`.
+> - Console lines get real levels (`SCRIPT ERROR` → `error`), color codes stripped, regex `pattern` filters, and `logCursor` from `manage_resource`.
+> - Compiled JavaScript stack locations (`@res/dist/server.js:L:C`) are mapped back to TypeScript sources through the resource's source maps.
+> - Lua tables that are sequences return as JSON arrays; `quat` is serialized; oversized results degrade (logs dropped, large values replaced) instead of failing; the Lua instruction budget resets whenever the game timer advances, so polling loops survive.
+> - "Did you mean" suggestions for misspelled natives/globals in Lua and JavaScript errors.
+> - The Lua executor and result/log events reject calls from other resources.
+> - `dist/host.cjs`: a separate stdio MCP for launch/connect/quit, game-window capture, real scan-code keyboard/mouse input and the client log file (FXServer's Node permission model blocks child processes, so these cannot run in the resource).
 
 ## Features
 
-| Capability | What you can do |
-| --- | --- |
-| **JavaScript + Lua** | Execute on the server or an authorized client. Read return values, stream logs and cancel cooperative work. |
-| **Game screenshots** | Capture PNG or JPEG images, with or without NUI, directly in your assistant. No external screenshot service. |
-| **NUI automation** | Inspect live DOM, execute JavaScript, click, type, select, scroll and wait for UI changes across resource frames. |
-| **UI debugging** | Observe console messages, exceptions and optional network metadata, attributed to the selected NUI frame. |
-| **Resource control** | Discover, start, stop and restart resources. Run server commands and wait for state changes. |
-| **World inspection** | Read resource metadata, inspect players and find nearby peds, vehicles and objects. |
-| **Repeatable testing** | Run scenarios with assertions, declared cleanup and screenshots retained as evidence. |
-| **Diagnostics** | Check permissions, runtime readiness, matching builds and CEF connectivity before testing. |
+| Capability                     | What you can do                                                                                                   |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| **JavaScript + Lua**           | Execute on the server or an authorized client. Read return values, stream logs and cancel cooperative work.       |
+| **Game screenshots**           | Capture PNG or JPEG images, with or without NUI, directly in your assistant. No external screenshot service.      |
+| **NUI automation**             | Inspect live DOM, execute JavaScript, click, type, select, scroll and wait for UI changes across resource frames. |
+| **UI debugging**               | Observe console messages, exceptions and optional network metadata, attributed to the selected NUI frame.         |
+| **Resource control**           | Discover, start, stop and restart resources. Run server commands and wait for state changes.                      |
+| **World inspection**           | Read resource metadata, inspect players and find nearby peds, vehicles and objects.                               |
+| **Client console**             | Stream the local game's F8 console into the logs and run client console commands (Legacy client devcon).          |
+| **TypeScript stacks**          | Map compiled `dist/*.js` stack locations back to `.ts` sources through source maps.                               |
+| **Game control (host server)** | Launch/join/quit FiveM, capture the game window, send real keyboard/mouse input, read the client log file.        |
+| **Repeatable testing**         | Run scenarios with assertions, declared cleanup and screenshots retained as evidence.                             |
+| **Diagnostics**                | Check permissions, runtime readiness, matching builds and CEF connectivity before testing.                        |
 
 **Standalone by design.** No framework, txAdmin, `screenshot-basic`, Yarn or webpack resource required. Prebuilt releases are ready to install. Uses the official MCP SDK and Streamable HTTP.
 
@@ -38,7 +52,9 @@ Go beyond writing code. Let your assistant run a snippet, inspect the result, in
 ## Requirements
 
 - A recent local FiveM server.
-- An AI assistant that supports **MCP Streamable HTTP**.
+- An AI assistant that supports **MCP Streamable HTTP** (and stdio for the optional host server).
+- For the client console stream: the Legacy FiveM client on the FXServer machine (devcon on `127.0.0.1:29200`).
+- For the host server: Windows and Node.js 22+ on the machine running the game.
 
 For client tools, NUI and screenshots, connect your FiveM client to the local server. NUI and screenshots also need the client on the same PC, connected through `127.0.0.1`, with CEF DevTools accessible.
 
@@ -79,27 +95,40 @@ The player must actually belong to `group.admin`, or receive `dolu_fivem_mcp.use
 
 ### 3. Connect your assistant
 
-| Setting | Value |
-| --- | --- |
-| MCP endpoint | `http://127.0.0.1:3210/mcp` |
-| Transport | Streamable HTTP |
-| Authentication | None |
-| HTTP health check | `http://127.0.0.1:3210/health` |
+| Setting           | Value                                     |
+| ----------------- | ----------------------------------------- |
+| MCP endpoint      | `http://127.0.0.1:3210/mcp`               |
+| Transport         | Streamable HTTP                           |
+| Authentication    | `Authorization: Bearer <token>`           |
+| HTTP health check | `http://127.0.0.1:3210/health` (no token) |
+
+The token comes from the `dolu_fivem_mcp_token` convar or, when unset, is generated once into `resources/dolu_fivem_mcp/.mcp-token` (never sent to clients). On start, the server console prints ready-to-paste configuration. For Claude Code:
+
+```powershell
+claude mcp add --transport http fivem http://127.0.0.1:3210/mcp --header "Authorization: Bearer <token>"
+claude mcp add fivem-host -e FIVEM_CONNECT=127.0.0.1:30120 -- node C:\path\to\dolu_fivem_mcp\dist\host.cjs
+```
 
 For hosts that use a `mcpServers` configuration:
 
 ```json
 {
   "mcpServers": {
-    "dolu_fivem_mcp": {
+    "fivem": {
       "type": "http",
-      "url": "http://127.0.0.1:3210/mcp"
+      "url": "http://127.0.0.1:3210/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    },
+    "fivem-host": {
+      "command": "node",
+      "args": ["C:\\path\\to\\dolu_fivem_mcp\\dist\\host.cjs"],
+      "env": { "FIVEM_CONNECT": "127.0.0.1:30120" }
     }
   }
 }
 ```
 
-The exact configuration format depends on your assistant. Use its HTTP transport, not stdio or the older HTTP+SSE transport. An assistant running in a VM, WSL or on another machine does not automatically share this loopback address.
+The exact configuration format depends on your assistant. Use its HTTP transport for `fivem`, not stdio or the older HTTP+SSE transport. An assistant running in a VM, WSL or on another machine does not automatically share this loopback address. `fivem-host` is optional and keeps working while FXServer or the game is down (launch, client log, window capture).
 
 ### 4. Check the connection
 
@@ -182,11 +211,11 @@ Call `game_screenshot`:
 }
 ```
 
-| Tool / option | Captures |
-| --- | --- |
-| `game_screenshot`, `includeNui: false` (default) | Game scene and GTA HUD, without NUI |
-| `game_screenshot`, `includeNui: true` | Game scene with the selected main CEF target composited over it |
-| `nui_screenshot` | The selected Chromium target only, not the GTA scene or an isolated frame |
+| Tool / option                                    | Captures                                                                  |
+| ------------------------------------------------ | ------------------------------------------------------------------------- |
+| `game_screenshot`, `includeNui: false` (default) | Game scene and GTA HUD, without NUI                                       |
+| `game_screenshot`, `includeNui: true`            | Game scene with the selected main CEF target composited over it           |
+| `nui_screenshot`                                 | The selected Chromium target only, not the GTA scene or an isolated frame |
 
 Both game screenshot modes require local CEF DevTools. Images are returned directly to the assistant; the resource does not automatically save or upload them.
 
@@ -194,22 +223,24 @@ Game and NUI captures are taken sequentially, so fast animations may not line up
 
 ## Tool reference
 
-The server exposes 35 tools. Your assistant can discover their full argument schemas with `tools/list`.
+The resource exposes 37 tools (35 without devcon); the host server exposes 10. Your assistant can discover their full argument schemas with `tools/list`.
 
 <details>
 <summary>Show all tools by purpose</summary>
 
-| Purpose | Tools |
-| --- | --- |
-| Readiness | `status`, `diagnose`, `list_players` |
-| Resources | `list_resources`, `inspect_resource`, `manage_resource`, `wait_for_resource`, `execute_command` |
-| Code execution | `execute_server`, `execute_client`, `list_executions`, `get_execution`, `cancel_execution` |
-| Logs | `read_logs`, `wait_for_log` |
-| Players and entities | `inspect_player`, `find_entities`, `inspect_entity` |
-| NUI inspection and input | `list_nui_frames`, `execute_nui`, `nui_snapshot`, `nui_click`, `nui_interact`, `nui_wait_for` |
-| NUI observations | `start_nui_observation`, `read_nui_observation`, `stop_nui_observation`, `list_nui_observations` |
-| Screenshots | `game_screenshot`, `nui_screenshot` |
-| Scenarios and evidence | `run_scenario`, `list_scenarios`, `get_scenario`, `get_evidence`, `delete_scenario` |
+| Purpose                       | Tools                                                                                                                                                            |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Readiness                     | `status`, `diagnose`, `list_players`                                                                                                                             |
+| Resources                     | `list_resources`, `inspect_resource`, `manage_resource`, `wait_for_resource`, `execute_command`                                                                  |
+| Code execution                | `execute_server`, `execute_client`, `list_executions`, `get_execution`, `cancel_execution`                                                                       |
+| Logs                          | `read_logs`, `wait_for_log`                                                                                                                                      |
+| Client F8 console             | `client_console_command`, `client_console_commands`                                                                                                              |
+| Players and entities          | `inspect_player`, `find_entities`, `inspect_entity`                                                                                                              |
+| NUI inspection and input      | `list_nui_frames`, `execute_nui`, `nui_snapshot`, `nui_click`, `nui_interact`, `nui_wait_for`                                                                    |
+| NUI observations              | `start_nui_observation`, `read_nui_observation`, `stop_nui_observation`, `list_nui_observations`                                                                 |
+| Screenshots                   | `game_screenshot`, `nui_screenshot`                                                                                                                              |
+| Scenarios and evidence        | `run_scenario`, `list_scenarios`, `get_scenario`, `get_evidence`, `delete_scenario`                                                                              |
+| Host server (`dist/host.cjs`) | `fivem_processes`, `fivem_launch`, `fivem_quit`, `read_client_log`, `game_window`, `game_focus`, `game_key`, `game_text`, `game_mouse`, `game_window_screenshot` |
 
 The MCP resource `fivem://dolu_fivem_mcp/execution-guide` provides execution guidance. The `test_resource` prompt suggests a development workflow.
 
@@ -220,7 +251,7 @@ The MCP resource `fivem://dolu_fivem_mcp/execution-guide` provides execution gui
 
 **Execution:** JavaScript snippets are async function bodies with `return` and `await`; `require` is server-only. Lua supports multiple return values. Use `ctx.sleep(ms)` (`await` in JavaScript), `ctx.alive()` and `ctx.onCleanup(...)` for cooperative work. Cleanup callbacks must be short and synchronous. After Node I/O, run server natives through `await ctx.game(() => nativeCall())`.
 
-**Results and logs:** Structured results are under `structuredContent.result`; completed executions include `outcome.values`, logs and timing. Special values such as Lua `nil` have explicit serialized representations. Use `executionId` to filter logs and pass `nextCursor` back as `after` to read new entries. Client logs cover snippets, not the entire F8 console.
+**Results and logs:** Structured results are under `structuredContent.result`; completed executions include `outcome.values`, logs and timing. Special values such as Lua `nil` have explicit serialized representations. Use `executionId` to filter logs and pass `nextCursor` back as `after` to read new entries. `source: "client"` holds snippet logs; `source: "client_console"` holds the local game's whole F8 console while devcon is connected. `level` works on console lines (`error` for `SCRIPT ERROR`, `Failed to`, red `^1` lines; `warn` for warnings and `^3` lines). `pattern` takes a case-insensitive regular expression; `contains` stays literal. Stack locations in compiled JavaScript (`@res/dist/server.js:L:C`) get the original source location appended in brackets when the resource ships a source map.
 
 **Efficient agent calls:** Reuse `status` until a restart, disconnect or readiness error; it already includes players. Screenshots and snippets do not need a full resource listing or routine diagnostics. For resource discovery, use `inspect_resource` when the name is known, or filter `list_resources` with `name` (case-insensitive substring) and/or `state` (for example, `{"name":"dolu","state":"started"}`). Without filters, the full inventory is still returned. The shared execution contract is in server instructions and the execution guide.
 
@@ -232,7 +263,7 @@ The MCP resource `fivem://dolu_fivem_mcp/execution-guide` provides execution gui
 
 **Scenarios:** `run_scenario` runs ordered tool steps with `equals`, `contains` or `exists` assertions and optional cleanup steps. Set a resource and, when needed, a player. The first failure skips subsequent main steps; declared cleanup is still attempted. Limits: one scenario at a time, 12 main steps, 4 cleanup steps, 60 seconds for the main work and a separate 10-second cleanup budget. Reports and image evidence expire after 15 minutes or a resource restart.
 
-**Direct HTTP:** Send JSON-RPC POST requests to `/mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. The transport is stateless; no session token or Authorization header is needed.
+**Direct HTTP:** Send JSON-RPC POST requests to `/mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. The transport is stateless (no session id), but every request needs `Authorization: Bearer <token>`.
 
 **Targeted NUI snapshots:** `nui_snapshot` accepts `selector` (exactly one subtree), `maxElements` (1-150, default 150), and `includeText` (default true). Use `includeText: false` when accessible labels suffice; element names and interactive refs remain available. Missing or ambiguous selectors fail explicitly. `truncated` indicates an incomplete scan. Defaults retain the document-wide snapshot and private input values remain excluded.
 
@@ -248,24 +279,30 @@ The MCP resource `fivem://dolu_fivem_mcp/execution-guide` provides execution gui
 
 All settings are optional. Defaults are shown below; see [config.example.cfg](config.example.cfg).
 
-| Convar | Default | Purpose |
-| --- | --- | --- |
-| `dolu_fivem_mcp_port` | `3210` | Local MCP HTTP port |
-| `dolu_fivem_mcp_ace` | `dolu_fivem_mcp.use` | Required player permission |
-| `dolu_fivem_mcp_cdp_port` | `13172` | Local CEF DevTools port |
-| `dolu_fivem_mcp_cdp_player` | `0` | Automatic selection; otherwise the server ID of the local CEF player |
-| `dolu_fivem_mcp_max_active` | `8` | Maximum active JS/Lua executions |
+| Convar                       | Default              | Purpose                                                                                             |
+| ---------------------------- | -------------------- | --------------------------------------------------------------------------------------------------- |
+| `dolu_fivem_mcp_port`        | `3210`               | Local MCP HTTP port                                                                                 |
+| `dolu_fivem_mcp_ace`         | `dolu_fivem_mcp.use` | Required player permission                                                                          |
+| `dolu_fivem_mcp_cdp_port`    | `13172`              | Local CEF DevTools port                                                                             |
+| `dolu_fivem_mcp_cdp_player`  | `0`                  | Automatic selection; otherwise the server ID of the local CEF player                                |
+| `dolu_fivem_mcp_max_active`  | `8`                  | Maximum active JS/Lua executions                                                                    |
+| `dolu_fivem_mcp_token`       | empty                | Bearer token; empty = generated into `.mcp-token`. Use `set`, never `setr`/`sets`                   |
+| `dolu_fivem_mcp_devcon_port` | empty                | Client devcon port: empty tries 29200 then 29300, a number pins it, `0` disables the client console |
+
+Host server environment: `FIVEM_EXE` (default: discovered from `%LOCALAPPDATA%\FiveM`, a running FiveM.exe or the registry), `FIVEM_CONNECT` (default join address, e.g. `127.0.0.1:30120`), `FIVEM_DEVCON_PORT` (as above).
 
 After changing configuration or rebuilding, run `restart dolu_fivem_mcp` **from the FXServer console**, outside an active MCP call. Watch mode only rebuilds files; it does not restart the resource.
 
-| Problem | What to check |
-| --- | --- |
-| Cannot connect to MCP | Resource started, correct port, assistant using the same loopback interface |
-| Player is not authorized | The player's actual ACE principals, not just their framework or txAdmin role |
-| Client is not ready / build mismatch | `status` and `diagnose`; restart the resource so server, client and NUI load matching builds |
-| NUI or screenshots are unavailable | Client must run on the FXServer machine and connect through loopback or one of that machine's own interface addresses; CEF DevTools must be accessible. `nuiReady` alone does not prove CDP works |
-| Multiple players or frames match | Specify `playerId` / `frameId`; configure `dolu_fivem_mcp_cdp_player` for ambiguous local CEF ownership |
-| Screenshot is black | Game rendering may be paused, minimized or genuinely black |
+| Problem                              | What to check                                                                                                                                                                                     |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cannot connect to MCP                | Resource started, correct port, assistant using the same loopback interface                                                                                                                       |
+| Player is not authorized             | The player's actual ACE principals, not just their framework or txAdmin role                                                                                                                      |
+| Client is not ready / build mismatch | `status` and `diagnose`; restart the resource so server, client and NUI load matching builds                                                                                                      |
+| NUI or screenshots are unavailable   | Client must run on the FXServer machine and connect through loopback or one of that machine's own interface addresses; CEF DevTools must be accessible. `nuiReady` alone does not prove CDP works |
+| Multiple players or frames match     | Specify `playerId` / `frameId`; configure `dolu_fivem_mcp_cdp_player` for ambiguous local CEF ownership                                                                                           |
+| Screenshot is black                  | Game rendering may be paused, minimized or genuinely black                                                                                                                                        |
+| `clientConsole.connected` is false   | Game not running or still loading, Enhanced client (devcon off by default: F8 → Console → Remote Console), or a different port                                                                    |
+| Host input does nothing              | The game window must be focusable; input tools focus it first and fail if Windows refuses foreground                                                                                              |
 
 ## Important limits
 
@@ -279,14 +316,14 @@ After changing configuration or rebuilding, run `restart dolu_fivem_mcp` **from 
 
 Built with TypeScript, the official MCP SDK v2, Zod and esbuild, with small Lua executors. The manifest uses FiveM's Node.js 22 runtime. Current FiveM artifacts use Lua 5.4 by default; [`lua54 'yes'` is deprecated](https://docs.fivem.net/docs/scripting-reference/resource-manifest/#lua54). Experimental OAL is intentionally disabled to preserve native-call compatibility.
 
-| Command | Purpose |
-| --- | --- |
-| `npm run check` | Typecheck, lint, tests and build |
-| `npm run build` | Rebuild the runtime bundles |
-| `npm run watch` | Rebuild when source files change |
-| `npm run test:live` | Test against a running server and one authorized, ready local client |
-| `npm run test:soak` | Run live checks with 20 game captures, alternating with/without NUI |
-| `npm run package:resource` | Validate and create a runtime archive |
+| Command                    | Purpose                                                              |
+| -------------------------- | -------------------------------------------------------------------- |
+| `npm run check`            | Typecheck, lint, tests and build                                     |
+| `npm run build`            | Rebuild the runtime bundles                                          |
+| `npm run watch`            | Rebuild when source files change                                     |
+| `npm run test:live`        | Test against a running server and one authorized, ready local client |
+| `npm run test:soak`        | Run live checks with 20 game captures, alternating with/without NUI  |
+| `npm run package:resource` | Validate and create a runtime archive                                |
 
 Live tests include deliberate snippet errors and timeouts. To save a report, use `npm run test:live -- --output C:\temp\dolu-fivem-mcp-report.json` (the parent directory must exist).
 

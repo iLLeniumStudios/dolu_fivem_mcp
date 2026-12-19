@@ -17,7 +17,8 @@ import {
 } from "../shared/protocol";
 import type { Config } from "./config";
 import { Jobs } from "./jobs";
-import { LogBuffer } from "./logs";
+import { LogBuffer, classifyConsoleLine } from "./logs";
+import { SourceMapResolver } from "./sourcemap";
 
 export function gameThread<T>(callback: () => T): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -42,6 +43,9 @@ export class GameService {
   readonly buildId = BUILD_ID;
   readonly jobs: Jobs;
   readonly logs: LogBuffer;
+  readonly sourceMaps = new SourceMapResolver((resource, file) =>
+    LoadResourceFile(resource, file),
+  );
   private readonly executor: JavascriptExecutor;
   private readonly names;
   private readonly clients = new Map<
@@ -90,14 +94,11 @@ export class GameService {
           this.jobs.list().some((job) => job.id === execution)
         )
           return;
-        this.logs.add({
-          source: "server",
-          level: "info",
-          channel: String(channel).slice(0, 128),
-          message: String(message),
-        });
+        this.consoleLine("server", String(channel), String(message));
       });
     }
+    on("onResourceStart", (name: string) => this.sourceMaps.invalidate(name));
+    on("onResourceStop", (name: string) => this.sourceMaps.invalidate(name));
     onNet(this.names.hello, (raw: unknown) => {
       const playerId = Number(source);
       if (
@@ -125,11 +126,19 @@ export class GameService {
     onNet(this.names.log, (raw: unknown) =>
       this.receiveProgress(raw, Number(source)),
     );
-    on(this.names.luaLog, (raw: unknown) =>
-      this.receiveProgress(raw, undefined, true),
-    );
+    // Local events can be raised by any resource; only our Lua executor may report.
+    const foreign = () => {
+      const invoker: unknown = GetInvokingResource();
+      return (
+        typeof invoker === "string" && invoker !== "" && invoker !== resource
+      );
+    };
+    on(this.names.luaLog, (raw: unknown) => {
+      if (!foreign()) this.receiveProgress(raw, undefined, true);
+    });
     on(this.names.luaResult, (id: unknown, raw: unknown) => {
       if (
+        !foreign() &&
         typeof id === "string" &&
         this.jobs.accepts(id) &&
         this.jobs.get(id).language === "lua"
@@ -154,6 +163,21 @@ export class GameService {
         }
       }
     }, 5000);
+  }
+
+  /** Classify a console line, map compiled JS stack locations back to their sources, and store it. */
+  consoleLine(
+    source: "server" | "client_console",
+    channel: string,
+    raw: string,
+  ): void {
+    const { level, message } = classifyConsoleLine(channel, raw);
+    this.logs.add({
+      source,
+      channel: channel.slice(0, 128),
+      level,
+      message: this.sourceMaps.annotate(message),
+    });
   }
 
   audit(message: string, error = false): void {
@@ -267,13 +291,15 @@ export class GameService {
           `Missing ACE: add_ace resource.${this.resource} command.${action} allow`,
         );
       }
+      const cursor = this.logs.read().nextCursor;
       ExecuteCommand(action === "refresh" ? "refresh" : `${action} ${name}`);
       this.audit(`resource ${action} ${name ?? ""}`);
       return {
         action,
         resource: name ?? null,
         state: name ? GetResourceState(name) : null,
-        note: "Command dispatched; inspect resource state and logs for readiness.",
+        logCursor: cursor,
+        note: "Command dispatched; pass logCursor as `after` to read_logs/wait_for_log to see its output, including errors printed synchronously.",
       };
     });
   }
@@ -448,6 +474,8 @@ export class GameService {
       if (typeof raw !== "string" || Buffer.byteLength(raw) > MAX_RESULT)
         throw new Error("Invalid or oversized result envelope");
       const outcome = outcomeSchema.parse(JSON.parse(raw));
+      if (outcome.error)
+        outcome.error = this.sourceMaps.annotate(outcome.error);
       const received = this.jobs.get(id).logs.length;
       if (!this.jobs.finish(id, outcome)) return;
       {
